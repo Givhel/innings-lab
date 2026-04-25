@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { AnimatePresence } from 'framer-motion';
 import confetti from 'canvas-confetti';
 
@@ -33,16 +33,16 @@ function App() {
   const [loading, setLoading] = useState(true);
   const [soundEnabled, setSoundEnabledState] = useState(true);
   const [insights, setInsights] = useState([]);
-  const [viewMode, setViewMode] = useState('career'); // 'match' | 'career'
+  const [viewMode, setViewMode] = useState('career');
 
-  // Modal / panel states
   const [showAddPlayer, setShowAddPlayer] = useState(false);
   const [showLogExperiment, setShowLogExperiment] = useState(false);
   const [logExperimentPlayerId, setLogExperimentPlayerId] = useState(null);
   const [analysisPlayerId, setAnalysisPlayerId] = useState(null);
   const [showMatchHistory, setShowMatchHistory] = useState(false);
 
-  // ===== COMPUTED =====
+  // Ref: prevents save effects from firing on initial Firestore load
+  const dataLoaded = useRef(false);
 
   const activeMatch = useMemo(
     () => matches.find(m => m.status === 'active') || null,
@@ -54,7 +54,6 @@ function App() {
     [matches]
   );
 
-  // Flatten innings based on current view mode
   const viewInnings = useMemo(() => {
     if (viewMode === 'match' && activeMatch) {
       return (activeMatch.innings || []).map(inn => ({
@@ -64,7 +63,7 @@ function App() {
         matchStartTime: activeMatch.startTime,
       }));
     }
-    // Career: all matches
+
     const all = [];
     matches.forEach(m => {
       (m.innings || []).forEach(inn => {
@@ -84,32 +83,48 @@ function App() {
     [players, viewInnings]
   );
 
-  // ===== LIFECYCLE =====
-
+  // ===== FIREBASE ASYNC LOAD =====
   useEffect(() => {
-    const timer = setTimeout(() => {
-      setPlayers(loadPlayers());
-      setMatches(loadMatches());
-      setSoundEnabledState(getSoundEnabled());
-      setLoading(false);
-    }, 600);
-    return () => clearTimeout(timer);
+    let cancelled = false;
+    async function loadData() {
+      try {
+        const [playersData, matchesData] = await Promise.all([
+          loadPlayers(),
+          loadMatches(),
+        ]);
+        if (cancelled) return;
+        setPlayers(playersData);
+        setMatches(matchesData);
+        setSoundEnabledState(getSoundEnabled());
+      } catch (e) {
+        console.error('Failed to load data from Firebase:', e);
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+          // Flip the ref AFTER React processes the state updates
+          // so the save effects skip the initial render
+          requestAnimationFrame(() => { dataLoaded.current = true; });
+        }
+      }
+    }
+    loadData();
+    return () => { cancelled = true; };
   }, []);
 
+  // ===== SAVE TO FIREBASE (only after initial load) =====
   useEffect(() => {
-    if (!loading) savePlayers(players);
-  }, [players, loading]);
+    if (!dataLoaded.current) return;
+    savePlayers(players);
+  }, [players]);
 
   useEffect(() => {
-    if (!loading) saveMatches(matches);
-  }, [matches, loading]);
+    if (!dataLoaded.current) return;
+    saveMatches(matches);
+  }, [matches]);
 
-  // Auto-switch to match view when a match starts
   useEffect(() => {
     if (activeMatch) setViewMode('match');
-  }, [activeMatch?.id]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // ===== MATCH HANDLERS =====
+  }, [activeMatch?.id]);
 
   const handleStartMatch = useCallback(() => {
     const now = new Date();
@@ -145,8 +160,6 @@ function App() {
     if (soundEnabled) playClickSound();
   }, [soundEnabled]);
 
-  // ===== PLAYER HANDLERS =====
-
   const handleAddPlayer = useCallback((name, image = null) => {
     const newPlayer = {
       id: generateId(),
@@ -159,7 +172,6 @@ function App() {
 
   const handleDeletePlayer = useCallback((playerId) => {
     setPlayers(prev => prev.filter(p => p.id !== playerId));
-    // Also remove their innings from all matches
     setMatches(prev =>
       prev.map(m => ({
         ...m,
@@ -169,8 +181,6 @@ function App() {
     setAnalysisPlayerId(prev => prev === playerId ? null : prev);
     if (soundEnabled) playClickSound();
   }, [soundEnabled]);
-
-  // ===== INNINGS HANDLERS =====
 
   const handleLogExperiment = useCallback((playerId, inningsData) => {
     if (!activeMatch) return;
@@ -194,20 +204,18 @@ function App() {
       )
     );
 
-    // Generate insights — gather all career innings for this player + the new one
     const allPlayerInnings = getPlayerInnings(playerId, matches);
-    allPlayerInnings.push({ ...innings, matchId: activeMatch.id, matchDate: activeMatch.date, matchStartTime: activeMatch.startTime });
+    allPlayerInnings.push({ ...innings });
+
     const newInsights = generateInsights(allPlayerInnings, innings);
     setInsights(newInsights);
     setTimeout(() => setInsights([]), 5000);
 
-    // Milestone checks
     if (innings.runs >= 50) {
       confetti({
         particleCount: 120,
         spread: 80,
         origin: { y: 0.6 },
-        colors: ['#39ff14', '#00d4ff', '#ff6b35', '#a855f7', '#f59e0b'],
       });
       if (soundEnabled) playMilestoneSound();
     } else {
@@ -227,10 +235,7 @@ function App() {
   }, []);
 
   const handleOpenLogExperiment = useCallback((playerId) => {
-    if (!activeMatch) {
-      // Prompt user — can't log without active match
-      return;
-    }
+    if (!activeMatch) return;
     setLogExperimentPlayerId(playerId || null);
     setShowLogExperiment(true);
     if (soundEnabled) playClickSound();
@@ -274,100 +279,8 @@ function App() {
           <EmptyState onAddPlayer={() => setShowAddPlayer(true)} />
         ) : (
           <>
-            {/* Active Match Banner */}
-            {activeMatch && (
-              <div className="match-banner active mb-6" id="active-match-banner">
-                <div className="flex items-center gap-3 flex-1 min-w-0">
-                  <div className="match-live-dot" />
-                  <div>
-                    <p className="text-sm font-bold" style={{ fontFamily: 'var(--font-display)', color: 'var(--color-neon-green)' }}>
-                      Match In Progress
-                    </p>
-                    <p className="text-xs" style={{ color: 'var(--color-text-muted)' }}>
-                      {activeMatch.date} · {activeMatch.innings.length} innings logged
-                    </p>
-                  </div>
-                </div>
-                <button onClick={handleEndMatch} className="btn-danger" style={{ padding: '6px 14px', fontSize: '0.78rem' }}>
-                  🏁 End Match
-                </button>
-              </div>
-            )}
-
-            {/* No active match prompt */}
-            {!activeMatch && (
-              <div className="match-banner idle mb-6" id="no-match-banner">
-                <div className="flex items-center gap-3 flex-1 min-w-0">
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--color-text-muted)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-                    <circle cx="12" cy="12" r="10" /><polyline points="12,6 12,12 16,14" />
-                  </svg>
-                  <p className="text-sm" style={{ color: 'var(--color-text-muted)' }}>
-                    No active match. Start a match to log innings.
-                  </p>
-                </div>
-                <button onClick={handleStartMatch} className="btn-primary" style={{ padding: '6px 14px', fontSize: '0.78rem' }}>
-                  🏏 Start Match
-                </button>
-              </div>
-            )}
-
-            {/* View Mode Toggle */}
-            <div className="flex items-center justify-center mb-8">
-              <div className="view-mode-toggle" id="view-mode-toggle">
-                <button
-                  className={`view-mode-btn ${viewMode === 'match' ? 'active' : ''}`}
-                  onClick={() => setViewMode('match')}
-                  disabled={!activeMatch}
-                  style={!activeMatch ? { opacity: 0.4, cursor: 'not-allowed' } : {}}
-                  id="view-mode-match"
-                >
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <circle cx="12" cy="12" r="5" />
-                    <line x1="12" y1="1" x2="12" y2="3" /><line x1="12" y1="21" x2="12" y2="23" />
-                    <line x1="4.22" y1="4.22" x2="5.64" y2="5.64" /><line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
-                    <line x1="1" y1="12" x2="3" y2="12" /><line x1="21" y1="12" x2="23" y2="12" />
-                    <line x1="4.22" y1="19.78" x2="5.64" y2="18.36" /><line x1="18.36" y1="5.64" x2="19.78" y2="4.22" />
-                  </svg>
-                  Current Match
-                </button>
-                <button
-                  className={`view-mode-btn ${viewMode === 'career' ? 'active' : ''}`}
-                  onClick={() => setViewMode('career')}
-                  id="view-mode-career"
-                >
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <circle cx="12" cy="12" r="10" /><polyline points="12,6 12,12 16,14" />
-                  </svg>
-                  Career
-                </button>
-              </div>
-            </div>
-
-            {/* Awards */}
             <AwardsBar awards={awards} viewMode={viewMode} />
 
-            {/* Section label */}
-            <div className="flex items-center justify-between mb-5">
-              <h2
-                className="text-sm font-semibold flex items-center gap-2"
-                style={{
-                  color: 'var(--color-text-muted)',
-                  fontFamily: 'var(--font-display)',
-                  letterSpacing: '0.05em',
-                  textTransform: 'uppercase',
-                }}
-              >
-                <span style={{ color: 'var(--color-electric-blue)' }}>◆</span>
-                Lab Subjects ({players.length})
-                {viewMode === 'match' && activeMatch && (
-                  <span className="badge badge-green" style={{ fontSize: '0.6rem', padding: '2px 8px', textTransform: 'none' }}>
-                    Live
-                  </span>
-                )}
-              </h2>
-            </div>
-
-            {/* Player cards grid */}
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
               <AnimatePresence mode="popLayout">
                 {players.map((player, i) => (
@@ -392,7 +305,6 @@ function App() {
         )}
       </main>
 
-      {/* Modals */}
       <AddPlayerModal
         isOpen={showAddPlayer}
         onClose={() => setShowAddPlayer(false)}
@@ -427,14 +339,10 @@ function App() {
         />
       )}
 
-      {/* Insights toasts */}
       <InsightsToast insights={insights} onDismiss={handleDismissInsights} />
 
-      {/* Footer */}
-      <footer className="text-center py-8 mt-12" style={{ borderTop: '1px solid var(--color-border-subtle)' }}>
-        <p className="text-xs" style={{ color: 'var(--color-text-muted)' }}>
-          Innings Lab — Cricket Analytics Dashboard 🧪🏏
-        </p>
+      <footer className="text-center py-8 mt-12">
+        <p className="text-xs">Innings Lab — Cricket Analytics Dashboard 🧪🏏</p>
       </footer>
     </div>
   );

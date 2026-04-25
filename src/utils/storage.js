@@ -1,149 +1,102 @@
 /**
- * localStorage persistence layer for Innings Lab
- * 
- * Data model (v2 — match-based):
- *   players: [{ id, name, image }]
- *   matches: [{ id, date, startTime, endTime, status, innings: [{ playerId, runs, balls, fours, sixes, twos, threes, out }] }]
+ * Firebase Firestore persistence layer for Innings Lab
+ *
+ * Key design decisions:
+ *  - savePlayers/saveMatches do a FULL SYNC: write current docs + delete removed ones.
+ *    This prevents ghost docs from reappearing after deletion.
+ *  - All public load/save functions are async and return Promises.
+ *  - Sound preference stays in localStorage (trivial, no need for network).
  */
 
-const PLAYERS_KEY = 'innings_lab_players_v2';
-const MATCHES_KEY = 'innings_lab_matches';
-const SOUND_KEY = 'innings_lab_sound';
-const LEGACY_KEY = 'innings_lab_players'; // v1 format
+import { db } from "../firebase";
+import {
+  collection, getDocs, setDoc, doc, deleteDoc, writeBatch,
+} from "firebase/firestore";
 
 // ===== PLAYERS =====
 
-export function loadPlayers() {
+export async function loadPlayers() {
   try {
-    const data = localStorage.getItem(PLAYERS_KEY);
-    if (data) return JSON.parse(data);
-
-    // Attempt migration from v1 format
-    const legacy = localStorage.getItem(LEGACY_KEY);
-    if (legacy) {
-      const v1Players = JSON.parse(legacy);
-      if (v1Players.length > 0) {
-        return migrateV1Data(v1Players).players;
-      }
-    }
-    return [];
-  } catch {
+    const snapshot = await getDocs(collection(db, "players"));
+    return snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+  } catch (e) {
+    console.error("Failed to load players:", e);
     return [];
   }
 }
 
-export function savePlayers(players) {
+/**
+ * Full-sync save: writes all current players and deletes any that
+ * were removed since the last load.
+ */
+export async function savePlayers(players) {
   try {
-    localStorage.setItem(PLAYERS_KEY, JSON.stringify(players));
+    const batch = writeBatch(db);
+    const colRef = collection(db, "players");
+
+    // Write current players
+    players.forEach(player => {
+      batch.set(doc(colRef, player.id), player);
+    });
+
+    // Delete docs that are no longer in the array
+    const snapshot = await getDocs(colRef);
+    const currentIds = new Set(players.map(p => p.id));
+    snapshot.docs.forEach(d => {
+      if (!currentIds.has(d.id)) {
+        batch.delete(doc(colRef, d.id));
+      }
+    });
+
+    await batch.commit();
   } catch (e) {
-    console.error('Failed to save players:', e);
+    console.error("Failed to save players:", e);
   }
 }
 
 // ===== MATCHES =====
 
-export function loadMatches() {
+export async function loadMatches() {
   try {
-    const data = localStorage.getItem(MATCHES_KEY);
-    if (data) return JSON.parse(data);
-
-    // Attempt migration from v1 format
-    const legacy = localStorage.getItem(LEGACY_KEY);
-    if (legacy) {
-      const v1Players = JSON.parse(legacy);
-      if (v1Players.length > 0) {
-        return migrateV1Data(v1Players).matches;
-      }
-    }
-    return [];
-  } catch {
-    return [];
-  }
-}
-
-export function saveMatches(matches) {
-  try {
-    localStorage.setItem(MATCHES_KEY, JSON.stringify(matches));
+    const snapshot = await getDocs(collection(db, "matches"));
+    return snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
   } catch (e) {
-    console.error('Failed to save matches:', e);
+    console.error("Failed to load matches:", e);
+    return [];
   }
 }
-
-// ===== MIGRATION =====
 
 /**
- * Migrate v1 player-centric data to v2 match-based structure.
- * Groups all innings by day into synthetic match sessions.
+ * Full-sync save: writes all current matches and deletes removed ones.
  */
-function migrateV1Data(v1Players) {
-  const players = v1Players.map(p => ({
-    id: p.id,
-    name: p.name,
-    image: p.image || null,
-  }));
+export async function saveMatches(matches) {
+  try {
+    const batch = writeBatch(db);
+    const colRef = collection(db, "matches");
 
-  // Collect ALL innings across all players, tagged with playerId
-  const allInnings = [];
-  v1Players.forEach(p => {
-    (p.innings || []).forEach(inn => {
-      allInnings.push({
-        playerId: p.id,
-        runs: inn.runs || 0,
-        balls: inn.balls || 0,
-        fours: inn.fours || 0,
-        sixes: inn.sixes || 0,
-        twos: inn.twos || 0,
-        threes: inn.threes || 0,
-        out: !!inn.out,
-        _timestamp: inn.date || Date.now(),
-      });
+    // Write current matches
+    matches.forEach(match => {
+      batch.set(doc(colRef, match.id), match);
     });
-  });
 
-  // Group innings by date (YYYY-MM-DD)
-  const dayMap = {};
-  allInnings.forEach(inn => {
-    const d = new Date(inn._timestamp);
-    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-    if (!dayMap[key]) dayMap[key] = { date: key, innings: [], timestamps: [] };
-    dayMap[key].innings.push({
-      playerId: inn.playerId,
-      runs: inn.runs,
-      balls: inn.balls,
-      fours: inn.fours,
-      sixes: inn.sixes,
-      twos: inn.twos,
-      threes: inn.threes,
-      out: inn.out,
+    // Delete removed matches
+    const snapshot = await getDocs(colRef);
+    const currentIds = new Set(matches.map(m => m.id));
+    snapshot.docs.forEach(d => {
+      if (!currentIds.has(d.id)) {
+        batch.delete(doc(colRef, d.id));
+      }
     });
-    dayMap[key].timestamps.push(inn._timestamp);
-  });
 
-  // Create match objects for each day
-  const matches = Object.values(dayMap).map(day => {
-    const startTime = Math.min(...day.timestamps);
-    const endTime = Math.max(...day.timestamps);
-    return {
-      id: generateId(),
-      date: day.date,
-      startTime,
-      endTime,
-      status: 'completed',
-      innings: day.innings,
-    };
-  }).sort((a, b) => a.startTime - b.startTime);
-
-  // Save migrated data
-  savePlayers(players);
-  saveMatches(matches);
-
-  // Clear legacy key so migration doesn't repeat
-  try { localStorage.removeItem(LEGACY_KEY); } catch {}
-
-  return { players, matches };
+    await batch.commit();
+  } catch (e) {
+    console.error("Failed to save matches:", e);
+  }
 }
 
-// ===== SOUND =====
+// ===== SOUND (localStorage — no need for network) =====
+
+const SOUND_KEY = 'innings_lab_sound';
 
 export function getSoundEnabled() {
   try {
